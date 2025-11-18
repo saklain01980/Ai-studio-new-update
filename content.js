@@ -28,6 +28,11 @@ let isSerialMode = false; // Add flag to track serial mode
 let assignedStartIndex = 0;
 let assignedEndIndex = 0;
 
+// Rate limit handling variables
+let maxProfileIndex = 10; // Maximum number of Google accounts to cycle through
+let rateLimitRetryCount = 0; // Track retries for current keyword batch
+const MAX_RATE_LIMIT_RETRIES = 10; // Maximum retries before giving up
+
 // ADD SYSTEM INSTRUCTION PROMPT AND FLAG
 let SYSTEM_INSTRUCTION_PROMPT = "";
 
@@ -84,7 +89,47 @@ dont give extra text, give only exact table column output`;
 (async function() {
     // Load system prompt from file
     await loadSystemPrompt();
-    
+
+    // Check if we switched accounts due to rate limit - resume collection
+    const urlParams = new URLSearchParams(window.location.search);
+    const resumeFromSwitch = await chrome.storage.local.get(['collectionState', 'rateLimitSwitch']);
+
+    if (resumeFromSwitch.collectionState && resumeFromSwitch.collectionState.isCollecting) {
+        // Check if URL contains profile index (indicates we switched accounts)
+        const currentUrl = window.location.href;
+        if (currentUrl.includes('/u/') && currentUrl.includes('/prompts/new_chat')) {
+            console.log('Detected account switch, will resume collection after page load');
+
+            // Restore state
+            isCollecting = resumeFromSwitch.collectionState.isCollecting || false;
+            currentIndex = resumeFromSwitch.collectionState.currentIndex || 0;
+            cityList = resumeFromSwitch.collectionState.cityList || [];
+            isMultiTabMode = resumeFromSwitch.collectionState.isMultiTabMode || false;
+            isSerialMode = resumeFromSwitch.collectionState.isSerialMode || false;
+            profileIndex = resumeFromSwitch.collectionState.profileIndex || 0;
+            assignedStartIndex = resumeFromSwitch.collectionState.assignedStartIndex || 0;
+            assignedEndIndex = resumeFromSwitch.collectionState.assignedEndIndex || 0;
+            originalCityList = resumeFromSwitch.collectionState.originalCityList || [];
+            failedInputs = resumeFromSwitch.collectionState.failedInputs || [];
+            inputsProcessedInThisTab = resumeFromSwitch.collectionState.inputsProcessedInThisTab || 0;
+
+            // Update profile index from URL
+            const match = currentUrl.match(/\/u\/(\d+)\//);
+            if (match) {
+                profileIndex = parseInt(match[1]);
+            }
+
+            // Resume collection after page is ready
+            setTimeout(async () => {
+                console.log(`Resuming collection on account ${profileIndex} from index ${currentIndex}`);
+                await updateStatus(`Resumed on account ${profileIndex}. Continuing from keyword ${currentIndex + 1}...`);
+                await processNextCity();
+            }, 3000);
+
+            return; // Skip the rest of the initialization
+        }
+    }
+
     const state = await chrome.storage.local.get(['collectionState', 'completedInputs', 'keywordBatchSize']);
     if (state.collectionState) {
         // FIXED: Only restore state if NOT in multi-tab mode
@@ -1029,20 +1074,20 @@ async function handleSkipButtonIfPresent() {
 
         // Try multiple selectors to find skip button
         let skipButton = document.querySelector('button[data-test-id="skip-button"]');
-        
+
         if (!skipButton) {
             skipButton = document.querySelector('button[aria-label*="Skip preference"]');
         }
-        
+
         if (!skipButton) {
             const buttons = Array.from(document.querySelectorAll('button'));
-            skipButton = buttons.find(btn => 
-                btn.textContent?.trim().toLowerCase() === 'skip' && 
+            skipButton = buttons.find(btn =>
+                btn.textContent?.trim().toLowerCase() === 'skip' &&
                 !btn.disabled &&
                 btn.offsetParent !== null // Check if visible
             );
         }
-        
+
         if (skipButton && !skipButton.disabled && !skipButton.getAttribute('aria-disabled')) {
             console.log('Skip button detected, clicking...');
             skipButton.click();
@@ -1053,6 +1098,83 @@ async function handleSkipButtonIfPresent() {
     } catch (error) {
         // Skip button handling is optional, don't throw error
         console.log('Skip button check completed (no skip button found or error):', error.message);
+    }
+}
+
+function detectRateLimitError() {
+    try {
+        // Check for rate limit error message in the latest model response
+        const modelContainers = document.querySelectorAll('.model-prompt-container[data-turn-role="Model"]');
+        if (modelContainers.length > 0) {
+            const latestContainer = modelContainers[modelContainers.length - 1];
+            const errorDiv = latestContainer.querySelector('.model-error');
+            if (errorDiv) {
+                const errorText = errorDiv.textContent || '';
+                if (errorText.toLowerCase().includes('rate limit') ||
+                    errorText.toLowerCase().includes("you've reached your rate limit")) {
+                    console.log('⚠️ Rate limit error detected');
+                    return true;
+                }
+            }
+        }
+        return false;
+    } catch (error) {
+        console.error('Error detecting rate limit:', error);
+        return false;
+    }
+}
+
+async function switchToNextAccount() {
+    try {
+        // Get current URL and extract profile index
+        const currentUrl = window.location.href;
+        let currentProfile = 0;
+
+        const match = currentUrl.match(/\/u\/(\d+)\//);
+        if (match) {
+            currentProfile = parseInt(match[1]);
+        }
+
+        // Calculate next profile index (cycle through 1-10)
+        let nextProfile = currentProfile + 1;
+        if (nextProfile > maxProfileIndex) {
+            nextProfile = 1; // Cycle back to first account
+        }
+
+        // Update profileIndex for future reference
+        profileIndex = nextProfile;
+
+        // Construct new URL with next profile
+        let newUrl;
+        if (match) {
+            // Replace existing profile index
+            newUrl = currentUrl.replace(/\/u\/\d+\//, `/u/${nextProfile}/`);
+        } else {
+            // Insert profile index into URL
+            newUrl = currentUrl.replace('aistudio.google.com/', `aistudio.google.com/u/${nextProfile}/`);
+        }
+
+        // Ensure we're going to new_chat
+        if (!newUrl.includes('/prompts/new_chat')) {
+            newUrl = newUrl.replace(/\/prompts\/.*$/, '/prompts/new_chat');
+            if (!newUrl.includes('/prompts/new_chat')) {
+                newUrl = `https://aistudio.google.com/u/${nextProfile}/prompts/new_chat`;
+            }
+        }
+
+        console.log(`🔄 Switching from account ${currentProfile} to account ${nextProfile}`);
+        console.log(`New URL: ${newUrl}`);
+
+        await updateStatus(`Rate limit hit. Switching to account ${nextProfile}...`);
+
+        // Navigate to new URL
+        window.location.href = newUrl;
+
+        // Return true to indicate we're switching (caller should stop processing)
+        return true;
+    } catch (error) {
+        console.error('Error switching to next account:', error);
+        return false;
     }
 }
 
@@ -1068,32 +1190,48 @@ async function waitForResponseAndScrape(keywordInfo, baselineTablesCount = 0) {
 
     console.log(`Waiting for response for ${logIdentifier}...`);
 
-    while (attempts < maxAttempts && isCollecting) { // ADD: && isCollecting check
+    while (attempts < maxAttempts && isCollecting) {
         // INSTANT ABORT: Double-check at start of each loop iteration
         if (!isCollecting) {
             console.log('🛑 Response wait aborted - collection stopped');
             throw new Error('Collection stopped by user');
         }
-        
+
+        // Check for rate limit error after a few seconds
+        if (attempts >= 3 && detectRateLimitError()) {
+            console.log('⚠️ Rate limit detected, will switch accounts');
+            rateLimitRetryCount++;
+
+            if (rateLimitRetryCount > MAX_RATE_LIMIT_RETRIES) {
+                throw new Error('Maximum rate limit retries exceeded across all accounts');
+            }
+
+            // Save current state before switching
+            await saveCollectionState();
+
+            // Switch to next account (this will navigate away)
+            await switchToNextAccount();
+
+            // This code won't execute as page will navigate
+            return;
+        }
+
         const tableSelector = '.model-prompt-container[data-turn-role="Model"] .table-container table';
         const runBtn = document.querySelector('button[aria-label="Run"]');
         const isRunDisabled = !!(runBtn && (runBtn.hasAttribute('disabled') || runBtn.getAttribute('aria-disabled') === 'true' || runBtn.classList.contains('disabled')));
         const isStopState = !!(runBtn && (runBtn.textContent?.trim().toLowerCase().includes('stop') || runBtn.classList.contains('stoppable')));
-
         let targetTable = null;
         const modelContainers = document.querySelectorAll('.model-prompt-container[data-turn-role="Model"]');
         if (modelContainers.length > 0) {
             const latestContainer = modelContainers[modelContainers.length - 1];
             targetTable = latestContainer.querySelector('.table-container table');
         }
-
         if (targetTable) {
             const dataRowCount = targetTable.querySelectorAll('tr:not(.table-header)').length;
             const tableTextLength = (targetTable.innerText || '').trim().length;
-
             if (dataRowCount >= 1 && tableTextLength >= 50) {
                 const isStable = await waitForQuietDOM(targetTable, 1500);
-                
+
                 if (isStable && isRunDisabled && !isStopState) {
                     if (tableTextLength === lastLength) {
                         stableCount++;
@@ -1101,13 +1239,16 @@ async function waitForResponseAndScrape(keywordInfo, baselineTablesCount = 0) {
                         stableCount = 0;
                         lastLength = tableTextLength;
                     }
-                    
+
                     if (stableCount >= 2) {
                         const structured = parseResultTable(targetTable);
                         if (structured && structured.rows.length > 0) {
                             await saveStructuredCityData(logIdentifier, structured, targetTable.outerHTML);
                             console.log(`✅ Scraped ${structured.rows.length} rows for ${logIdentifier}`);
-                            
+
+                            // Reset rate limit retry count on success
+                            rateLimitRetryCount = 0;
+
                             if (autoCopyResponse) {
                                 await autoCopyAIResponse(inputForCopy);
                             }
@@ -1117,7 +1258,7 @@ async function waitForResponseAndScrape(keywordInfo, baselineTablesCount = 0) {
                 }
             }
         }
-        
+
         if (attempts % 10 === 0 && attempts > 0) {
             console.log(`Still waiting for ${logIdentifier} response... (${attempts}s elapsed)`);
         }
